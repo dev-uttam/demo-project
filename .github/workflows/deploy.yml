@@ -1,0 +1,113 @@
+
+name: Universal Auto Deployment
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event.repository.name != 'webguru-project-template'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      BASE_PATH: /home1/eyeglass/public_html/projects/g2
+      PROJECT_NAME: ${{ github.event.repository.name }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+
+          : "${SSH_PRIVATE_KEY:?Missing SSH_PRIVATE_KEY}"
+          : "${SSH_KNOWN_HOSTS:?Missing SSH_KNOWN_HOSTS}"
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Create Project Directory and Deploy
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USERNAME: ${{ secrets.SSH_USERNAME }}
+        run: |
+          set -euo pipefail
+
+          : "${SSH_HOST:?Missing SSH_HOST}"
+          : "${SSH_PORT:?Missing SSH_PORT}"
+          : "${SSH_USERNAME:?Missing SSH_USERNAME}"
+
+          if [[ ! "$PROJECT_NAME" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            echo "Invalid repository name"
+            exit 1
+          fi
+
+          DEPLOY_PATH="${BASE_PATH}/${PROJECT_NAME}"
+
+          echo "Project: $PROJECT_NAME"
+          echo "Deployment Path: $DEPLOY_PATH"
+
+          SSH_OPTIONS=(
+            -i "$HOME/.ssh/deploy_key"
+            -p "$SSH_PORT"
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o ConnectTimeout=15
+          )
+
+          ssh "${SSH_OPTIONS[@]}" \
+            "${SSH_USERNAME}@${SSH_HOST}" \
+            "test -d '$BASE_PATH' && test ! -L '$DEPLOY_PATH' && mkdir -p '$DEPLOY_PATH' && test -w '$DEPLOY_PATH'"
+
+          rsync -az \
+            --itemize-changes \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='.gitignore' \
+            --exclude='README.md' \
+            --exclude='.cpanel.yml' \
+            --exclude='wp-config.php' \
+            --exclude='.env' \
+            --exclude='.env.*' \
+            --exclude='node_modules/' \
+            --exclude='wp-content/uploads/' \
+            --exclude='wp-content/cache/' \
+            --exclude='wp-content/upgrade/' \
+            --exclude='*.log' \
+            --exclude='*.sql' \
+            --exclude='*.pem' \
+            --exclude='*.key' \
+            --exclude='.vscode/' \
+            --exclude='.idea/' \
+            -e "ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15" \
+            ./ "${SSH_USERNAME}@${SSH_HOST}:${DEPLOY_PATH}/"
+
+          echo "Deployment completed successfully!"
+
+      - name: Clean Up SSH Key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
